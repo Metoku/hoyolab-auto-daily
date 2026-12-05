@@ -12,9 +12,8 @@ const endpoints = {
   hsr: 'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202303301540311',
   hi3: 'https://sg-public-api.hoyolab.com/event/mani/sign?act_id=e202110291205111',
   tot: 'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202202281857121',
-  // act_id is verified from the Petit Planet check-in page; the host/path below follows
-  // the same luna/os pattern as hsr/tot and is UNVERIFIED — confirm on first run
-  pp:  'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202611201450041',
+  // Official Petit Planet sign endpoint. act_id is sent in the POST body (see gamesMeta.pp.actId).
+  pp:  'https://sg-act-public-api.hoyolab.com/event/luna/hyg/os/sign?lang=en-us',
 }
 
 // Metadata for rich Discord embeds
@@ -69,6 +68,7 @@ const gamesMeta = {
     author: 'Petit Planet',
     color: 0x7FD1C7, // Placeholder soft teal — not researched from official branding
     simple: true,    // No game record / rewards lookup yet (game ID and info/home URLs unverified)
+    actId: 'e202611201450041', // Sent in the POST body. Returned -500012 (event ended) last run
   },
 }
 
@@ -369,7 +369,7 @@ async function run(cookie, games, accountNumber = 1) {
     // begin check in
     const endpoint = endpoints[game]
     const url = new URL(endpoint)
-    const actId = url.searchParams.get('act_id')
+    const actId = url.searchParams.get('act_id') ?? gamesMeta[game]?.actId
 
     url.searchParams.set('lang', 'en-us')
 
@@ -468,6 +468,7 @@ async function run(cookie, games, accountNumber = 1) {
     const errorCodes = {
       '-100': 'Your cookie has expired or is invalid. Please update your COOKIE secret',
       '-10002': "You haven't played this game",
+      '-500012': 'This event has ended. The act_id needs updating in index.js',
     }
 
     log('debug', game, `Headers`, Object.fromEntries(res.headers))
