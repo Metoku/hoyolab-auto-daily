@@ -84,7 +84,7 @@ const redeemableGames = {
   gi:  { param: 'genshin',  baseUrl: 'https://sg-hk4e-api.hoyoverse.com/common/apicdkey/api/webExchangeCdkey',         method: 'GET',  bizKey: 'hk4e_global',  regionMap: { SEA: 'os_asia', NA: 'os_usa', EU: 'os_euro', TW: 'os_cht' } },
   hsr: { param: 'starrail', baseUrl: 'https://sg-hkrpg-api.hoyoverse.com/common/apicdkey/api/webExchangeCdkeyRisk',    method: 'POST', bizKey: 'hkrpg_global', regionMap: { NA: 'prod_official_usa', EU: 'prod_official_eur', SEA: 'prod_official_asia', TW: 'prod_official_cht' } },
   zzz: { param: 'zenless',  baseUrl: 'https://public-operation-nap.hoyoverse.com/common/apicdkey/api/webExchangeCdkey', method: 'GET',  bizKey: 'nap_global',   regionMap: { TW: 'prod_gf_sg', SEA: 'prod_gf_jp', EU: 'prod_gf_eu', NA: 'prod_gf_us' } },
-  pp: { baseUrl: 'https://sg-public-api.hoyoverse.com/common/apicdkey/api/webExchangeCdkey', method: 'GET', bizKey: 'hyg_global', codeSource: 'https://www.pockettactics.com/petit-planet/codes' },
+  pp: { baseUrl: 'https://hyg-sdk-os.hoyoverse.com/common/apicdkey/api/webExchangeCdkeyRisk', method: 'POST', bizKey: 'hyg_global', codeSource: 'https://www.pockettactics.com/petit-planet/codes' },
 }
 
 
@@ -341,11 +341,22 @@ async function redeemCode(game, account, code) {
   })
   if (game === 'gi') params.set('sLangKey', 'en-us')
 
-  const url = `${config.baseUrl}?${params}`
+  const isPetit = game === 'pp'
+  const url = isPetit ? config.baseUrl : `${config.baseUrl}?${params}`
+  const headers = { 'User-Agent': USER_AGENT, Cookie: redemptionCookie }
+  const options = { method: config.method, headers }
+  if (isPetit) {
+    headers['Content-Type'] = 'application/json'
+    headers['x-rpc-game_biz'] = config.bizKey
+    options.body = JSON.stringify({
+      cdkey: code, game_biz: config.bizKey, region: internalRegion,
+      uid: String(account.uid), lang: 'en-us',
+    })
+    log('debug', 'Petit Planet redemption request:', options.method, config.bizKey, internalRegion)
+  }
   try {
     const res = await fetch(url, {
-      method: config.method,
-      headers: { 'User-Agent': USER_AGENT, Cookie: redemptionCookie },
+      ...options,
       redirect: 'error',
       signal: AbortSignal.timeout(20000),
     })
@@ -365,6 +376,10 @@ async function redeemCode(game, account, code) {
     const alreadyRedeemed = retcode === -2017 || retcode === -2018
     const invalidCode     = retcode === -2003
     const onCooldown      = retcode === -2016
+
+    if (game === 'pp' && retcode === -1048) {
+      return { success: false, stop: true, retcode, message: 'System busy (-1048); redemption not confirmed. Try the official redemption page before running again.' }
+    }
 
     if (onCooldown) {
       return { success: false, cooldown: true, retryAfter: 15, message: data.message ?? 'Redemption cooldown' }
