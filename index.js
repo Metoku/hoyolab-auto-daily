@@ -12,7 +12,7 @@ const endpoints = {
   hsr: 'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202303301540311',
   hi3: 'https://sg-public-api.hoyolab.com/event/mani/sign?act_id=e202110291205111',
   tot: 'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202202281857121',
-  // Official Petit Planet sign endpoint. act_id is sent in the POST body (see gamesMeta.pp.actId).
+  // Petit Planet uses the hyg API game key; pp remains the local GAMES alias.
   pp:  'https://sg-act-public-api.hoyolab.com/event/luna/hyg/os/sign?lang=en-us',
 }
 
@@ -67,8 +67,10 @@ const gamesMeta = {
     fullName: 'Petit Planet',
     author: 'Petit Planet',
     color: 0x7FD1C7, // Placeholder soft teal — not researched from official branding
-    simple: true,    // No game record / rewards lookup yet (game ID and info/home URLs unverified)
-    actId: 'e202611201450041', // Sent in the POST body. Returned -500012 (event ended) last run
+    gameId: 10,
+    simple: true,    // Keep the existing minimal check-in embed
+    actId: 'e202611201450041',
+    signGame: 'hyg', // HoYoLAB API identifier, distinct from the local pp alias
   },
 }
 
@@ -77,11 +79,12 @@ const checkInResults = []
 // Stores error data for rich error embeds
 const errorEmbeds = []
 
-// Games that support code redemption via the ennead.cc API
+// Code redemption endpoints. Existing games keep their known working exchange APIs.
 const redeemableGames = {
   gi:  { param: 'genshin',  baseUrl: 'https://sg-hk4e-api.hoyoverse.com/common/apicdkey/api/webExchangeCdkey',         method: 'GET',  bizKey: 'hk4e_global',  regionMap: { SEA: 'os_asia', NA: 'os_usa', EU: 'os_euro', TW: 'os_cht' } },
   hsr: { param: 'starrail', baseUrl: 'https://sg-hkrpg-api.hoyoverse.com/common/apicdkey/api/webExchangeCdkeyRisk',    method: 'POST', bizKey: 'hkrpg_global', regionMap: { NA: 'prod_official_usa', EU: 'prod_official_eur', SEA: 'prod_official_asia', TW: 'prod_official_cht' } },
   zzz: { param: 'zenless',  baseUrl: 'https://public-operation-nap.hoyoverse.com/common/apicdkey/api/webExchangeCdkey', method: 'GET',  bizKey: 'nap_global',   regionMap: { TW: 'prod_gf_sg', SEA: 'prod_gf_jp', EU: 'prod_gf_eu', NA: 'prod_gf_us' } },
+  pp: { baseUrl: 'https://sg-public-api.hoyoverse.com/common/apicdkey/api/webExchangeCdkey', method: 'GET', bizKey: 'hyg_global', codeSource: 'https://www.pockettactics.com/petit-planet/codes' },
 }
 
 
@@ -112,7 +115,9 @@ async function getAccountDetails(cookie, game) {
     const data = await res.json()
     if (data.retcode !== 0) throw new Error(`getGameRecordCard failed: ${JSON.stringify(data)}`)
 
-    const account = data.data.list.find(a => a.game_id === meta.gameId)
+    const account = data.data.list.find(a => game === 'pp'
+      ? (String(a.game_name ?? '').toLowerCase() === 'petit planet' || Number(a.game_id) === 10) && a.game_role_id && a.region
+      : a.game_id === meta.gameId)
     if (!account) throw new Error(`No ${meta.fullName} account found for ltuid ${ltuid}`)
 
     return {
@@ -120,6 +125,7 @@ async function getAccountDetails(cookie, game) {
       nickname: account.nickname,
       rank: account.level,
       region: fixRegion(account.region),
+      rawRegion: account.region,
     }
   } catch (e) {
     log('debug', `getAccountDetails(${game}): ${e.message}`)
@@ -169,10 +175,48 @@ async function getAwards(cookie, game) {
   }
 }
 
+// Petit Planet: discover actual role and region, never guess from the UID.
+// Role discovery follows HoYoLAB's binding API; some accounts may not expose hyg_global yet.
+async function getRedemptionAccount(cookie, game) {
+  if (game !== 'pp') return getAccountDetails(cookie, game)
+  const valid = role => /^\d+$/.test(String(role?.game_uid ?? '')) &&
+    /^[a-zA-Z0-9_]{2,64}$/.test(String(role?.region ?? ''))
+  const toAccount = role => ({ uid: String(role.game_uid), nickname: role.nickname ?? 'Petit Planet',
+    rank: role.level ?? '-', region: role.region_name ?? role.region, rawRegion: role.region })
+  const urls = [
+    ['https://api-account-os.hoyolab.com/binding/api/getUserGameRolesByLtoken', cookie],
+    ['https://api-account-os.hoyoverse.com/binding/api/getUserGameRolesByCookie?game_biz=hyg_global', extractRedemptionCookie(cookie)],
+  ]
+  for (const [url, auth] of urls) {
+    if (!auth) continue
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, Cookie: auth }, redirect: 'error', signal: AbortSignal.timeout(15000) })
+      const json = await res.json()
+      if (!res.ok || json.retcode !== 0 || !Array.isArray(json.data?.list)) continue
+      const roles = json.data.list.filter(r => valid(r) && (r.game_biz === 'hyg_global' ||
+        (url.includes('game_biz=hyg_global') && !r.game_biz)))
+      if (roles.length) return toAccount(roles.find(r => r.is_chosen === true) ?? roles[0])
+    } catch (e) { log('debug', 'Petit Planet role lookup:', e.message) }
+  }
+  const card = await getAccountDetails(cookie, game)
+  if (card && valid({ game_uid: card.uid, region: card.rawRegion })) return card
+  // Optional per-account override, only if the user supplies an exact API region.
+  try {
+    const id = cookie.match(/(?:^|;\s*)ltuid(?:_v2)?=([^;]+)/)?.[1]
+    const manual = JSON.parse(process.env.PP_ROLES || '{}')[id]
+    if (valid({ game_uid: manual?.uid, region: manual?.region })) {
+      return toAccount({ game_uid: manual.uid, region: manual.region, nickname: manual.nickname })
+    }
+  } catch (e) { log('debug', 'Invalid PP_ROLES configuration') }
+  log('info', game, 'Redemption skipped: Petit Planet role/region unavailable. Configure PP_ROLES if needed.')
+  return null
+}
+
 // --- Persistent redeemed codes via local cache file ---
 // The workflow caches this file between runs using actions/cache
 
 import { readFileSync, writeFileSync, existsSync } from 'fs'
+import { createHash } from 'node:crypto'
 
 const CACHE_FILE = '.redeemed-codes.json'
 
@@ -184,8 +228,8 @@ function loadRedeemedCodes() {
       return {}
     }
     const parsed = JSON.parse(readFileSync(CACHE_FILE, 'utf8'))
-    const result = Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, new Set(v)]))
-    console.log('[redeemed-codes] Loaded:', JSON.stringify(Object.fromEntries(Object.entries(result).map(([k, v]) => [k, [...v]]))))
+    const result = Object.fromEntries(Object.entries(parsed).filter(([k, v]) => k.startsWith('v2:') && Array.isArray(v)).map(([k, v]) => [k, new Set(v)]))
+    console.log('[redeemed-codes] Loaded confirmed role-specific cache')
     return result
   } catch (e) {
     console.log(`[redeemed-codes] load error: ${e.message}`)
@@ -200,23 +244,57 @@ function saveRedeemedCodes(codesMap) {
       null, 2
     )
     writeFileSync(CACHE_FILE, serialized, 'utf8')
-    console.log('[redeemed-codes] Saved:', serialized)
+    console.log('[redeemed-codes] Saved confirmed role-specific cache')
   } catch (e) {
     console.log(`[redeemed-codes] save error: ${e.message}`)
   }
 }
 
-async function fetchActiveCodes(game) {
-  try {
-    const config = redeemableGames[game]
-    if (!config) return []
-    const res = await fetch(`https://api.ennead.cc/mihoyo/${config.param}/codes`)
-    const data = await res.json()
-    return data.active ?? []
-  } catch (e) {
-    log('debug', `fetchActiveCodes(${game}): ${e.message}`)
-    return []
+// Official feed first, plus existing third-party feed for broader coverage.
+// Only official HoYoLAB requests receive cookies; public sources never do.
+async function fetchActiveCodes(game, cookie) {
+  const config = redeemableGames[game]
+  if (!config) return []
+  const found = new Set()
+  const add = code => {
+    if (typeof code === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(code.trim())) found.add(code.trim())
   }
+  const request = (url, headers = {}) => fetch(url, {
+    headers, redirect: 'error', signal: AbortSignal.timeout(20000)
+  })
+  const gameId = gamesMeta[game]?.gameId
+  if (gameId) {
+    try {
+      const res = await request(`https://bbs-api-os.hoyolab.com/community/painter/wapi/circle/channel/guide/material?game_id=${gameId}`,
+        { 'User-Agent': USER_AGENT, Cookie: cookie })
+      const data = await res.json()
+      if (!res.ok || data.retcode !== 0 || !Array.isArray(data.data?.modules)) throw new Error('Official feed unavailable')
+      for (const module of data.data.modules) {
+        for (const bonus of (Array.isArray(module?.exchange_group?.bonuses) ? module.exchange_group.bonuses : [])) add(bonus?.exchange_code)
+      }
+    } catch (e) { log('debug', `Official code feed (${game}): ${e.message}`) }
+  }
+  try {
+    if (config.param) {
+      const res = await request(`https://api.ennead.cc/mihoyo/${config.param}/codes`)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json()
+      if (Array.isArray(data.active)) for (const item of data.active) add(typeof item === 'string' ? item : item?.code)
+    } else if (config.codeSource) {
+      const res = await request(config.codeSource, { 'User-Agent': USER_AGENT })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const html = await res.text()
+      if (html.length > 3 * 1024 * 1024) throw new Error('Code page too large')
+      // Restrict parsing to the active-code list, excluding the expired list and unrelated articles.
+      const start = html.search(/(?:all the active|active|new)\s+Petit Planet codes\s*:/i)
+      if (start < 0) throw new Error('Active code section not found')
+      const section = html.slice(start)
+      const ul = section.match(/<ul\b[^>]*>([\s\S]*?)<\/ul>/i)?.[1] ?? ''
+      for (const match of ul.matchAll(/<li\b[^>]*>\s*(?:<[^>]+>\s*)*([A-Za-z0-9_-]{4,64})(?=\s*(?:<|&nbsp;|[-–:]))/gi)) add(match[1])
+    }
+  } catch (e) { log('debug', `Public code feed (${game}): ${e.message}`) }
+  if (!found.size) log('debug', `No active codes found for ${game}`)
+  return [...found].slice(0, 60).map(code => ({ code }))
 }
 
 function extractRedemptionCookie(rawCookie) {
@@ -242,7 +320,7 @@ function extractRedemptionCookie(rawCookie) {
 
 async function redeemCode(game, account, code) {
   const config = redeemableGames[game]
-  const internalRegion = config.regionMap[account.region]
+  const internalRegion = game === 'pp' ? account.rawRegion : config.regionMap[account.region]
   if (!internalRegion) {
     log('debug', `redeemCode: unknown region ${account.region} for ${game}`)
     return { success: false, message: `Unknown region: ${account.region}` }
@@ -264,84 +342,80 @@ async function redeemCode(game, account, code) {
   if (game === 'gi') params.set('sLangKey', 'en-us')
 
   const url = `${config.baseUrl}?${params}`
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const res = await fetch(url, {
-        method: config.method,
-        headers: { 'User-Agent': USER_AGENT, Cookie: redemptionCookie },
-      })
-      const data = await res.json()
-      log('debug', `redeemCode(${game}, ${code}):`, data)
-
-      const retcode = data.retcode
-      // -2017, -2018: already redeemed — -2003: expired/invalid — -2016: cooldown
-      const alreadyRedeemed = retcode === -2017 || retcode === -2018
-      const invalidCode     = retcode === -2003
-      const onCooldown      = retcode === -2016
-
-      if (onCooldown) {
-        log('debug', `Code ${code} on cooldown, waiting 15s before retry (attempt ${attempt}/3)`)
-        await sleep(15000)
-        continue
-      }
-
-      return {
-        success: retcode === 0,
-        alreadyRedeemed,
-        invalidCode,
-        message: data.message ?? JSON.stringify(data),
-      }
-    } catch (e) {
-      return { success: false, alreadyRedeemed: false, invalidCode: false, message: e.message }
+  try {
+    const res = await fetch(url, {
+      method: config.method,
+      headers: { 'User-Agent': USER_AGENT, Cookie: redemptionCookie },
+      redirect: 'error',
+      signal: AbortSignal.timeout(20000),
+    })
+    if (res.status === 429 || res.headers.has('retry-after')) {
+      const raw = res.headers.get('retry-after')
+      const seconds = raw == null ? 15 : (/^\d+$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000)
+      return { success: false, cooldown: true, retryAfter: Number.isFinite(seconds) ? Math.max(15, seconds) : 15, message: `Rate limited (HTTP ${res.status})` }
     }
-  }
+    if (!res.ok) return { success: false, message: `HTTP ${res.status}; outcome unconfirmed` }
+    const data = await res.json()
+    log('debug', `redeemCode(${game}, ${code}):`, data)
 
-  return { success: false, alreadyRedeemed: false, invalidCode: false, message: 'Cooldown retry limit reached' }
+    const retcode = Number(data.retcode)
+    if (data.retcode == null || !Number.isFinite(retcode)) return { success: false, message: 'Invalid redemption response' }
+    if (data.data?.is_risk || Number(data.data?.risk_code ?? 0) !== 0) return { success: false, stop: true, message: 'Verification required; redeem manually' }
+    // Existing provider codes: do not treat generic failures as globally expired.
+    const alreadyRedeemed = retcode === -2017 || retcode === -2018
+    const invalidCode     = retcode === -2003
+    const onCooldown      = retcode === -2016
+
+    if (onCooldown) {
+      return { success: false, cooldown: true, retryAfter: 15, message: data.message ?? 'Redemption cooldown' }
+    }
+
+    return {
+      success: retcode === 0,
+      alreadyRedeemed,
+      invalidCode,
+      stop: retcode === -100 || retcode === -1071,
+      retcode,
+      message: data.message ?? JSON.stringify(data),
+    }
+  } catch (e) {
+    return { success: false, alreadyRedeemed: false, invalidCode: false, message: e.message }
+  }
 }
 
 // Load once globally at startup
 const allRedeemedCodes = loadRedeemedCodes()
 
 async function redeemCodesForAccount(game, account) {
-  // Validate cookie before fetching codes
-  const redemptionCookie = extractRedemptionCookie(account.cookie)
-  if (!redemptionCookie) {
+  if (!extractRedemptionCookie(account.cookie)) {
     log('error', game, 'Code redemption skipped: missing cookie_token or account_id in cookie')
     return []
   }
-
-  const codes = await fetchActiveCodes(game)
-  if (codes.length === 0) return []
-
-  if (!allRedeemedCodes[game]) allRedeemedCodes[game] = new Set()
-
+  const codes = await fetchActiveCodes(game, account.cookie)
+  if (!codes.length) return []
+  // Legacy game-only cache contains unconfirmed attempts. Do not trust it.
+  // Scope confirmed redemptions to the exact game role and region.
+  const roleKey = createHash('sha256').update(`${account.rawRegion ?? account.region}:${account.uid}`).digest('hex')
+  const cacheKey = `v2:${game}:${roleKey}`
+  const cache = allRedeemedCodes[cacheKey] ??= new Set()
   const results = []
-
   for (const { code } of codes) {
-    // Skip codes already saved as redeemed in persistent storage
-    if (allRedeemedCodes[game].has(code)) {
-      log('debug', `Code ${code} already redeemed previously for ${game}, skipping`)
-      continue
-    }
-
+    if (cache.has(code)) continue
     const result = await redeemCode(game, account, code)
-
-    if (result.alreadyRedeemed) {
-      allRedeemedCodes[game].add(code)
-      log('debug', `Code ${code} already redeemed on account, saving to cache`)
-    } else if (result.invalidCode) {
-      log('debug', `Code ${code} is expired or invalid, skipping`)
-    } else {
-      // Save to cache regardless of success/failure — if it was attempted, no need to retry
-      allRedeemedCodes[game].add(code)
+    if (result.success || result.alreadyRedeemed) cache.add(code)
+    if (!result.alreadyRedeemed && !result.invalidCode) {
       results.push({ code, ...result })
       log('info', game, `Code ${code}: ${result.message}`)
+    } else if (result.invalidCode) {
+      log('debug', game, `Code ${code}: ${result.message}; not cached as redeemed`)
     }
-
-    // Always wait 15s after each attempt before moving to the next code
-    await sleep(15000)
+    if (result.stop) break
+    // Do not replay throttled requests immediately or send further requests during a long cooldown.
+    if (result.cooldown) {
+      if (result.retryAfter > 60) break
+      await sleep(result.retryAfter * 1000)
+    } else await sleep(15000)
   }
-
   return results
 }
 
@@ -373,10 +447,9 @@ async function run(cookie, games, accountNumber = 1) {
 
     url.searchParams.set('lang', 'en-us')
 
-    const body = JSON.stringify({
-      lang: 'en-us',
-      act_id: actId
-    })
+    const body = JSON.stringify(game === 'pp'
+      ? { act_id: actId }
+      : { lang: 'en-us', act_id: actId })
 
     // headers from valid browser request
     const headers = new Headers()
@@ -399,16 +472,29 @@ async function run(cookie, games, accountNumber = 1) {
     headers.set('sec-fetch-site', 'same-site')
     headers.set('sec-gpc', '1')
 
-    headers.set("x-rpc-signgame", game)
+    headers.set('x-rpc-signgame', gamesMeta[game]?.signGame ?? game)
+
+    if (game === 'pp') {
+      headers.set('content-type', 'application/json;charset=UTF-8')
+      headers.set('referer', 'https://act.hoyolab.com/planet/mx-community/signin/index.html')
+    }
 
     headers.set('user-agent', 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
 
-    const res = await fetch(url, { method: 'POST', headers, body })
+    const res = await fetch(url, { method: 'POST', headers, body, ...(game === 'pp' ? { redirect: 'error', signal: AbortSignal.timeout(20000) } : {}) })
     const json = await res.json()
     const code = String(json.retcode)
     const successCodes = {
       '0': 'Successfully checked in!',
       '-5003': 'Already checked in for today',
+    }
+
+    // A risk challenge is not a successful check-in, even if retcode is 0.
+    if (game === 'pp' && code === '0' && (json.data?.is_risk || Number(json.data?.risk_code ?? 0) !== 0)) {
+      const errorMessage = 'Verification required. Please check in manually on HoYoLAB.'
+      log('error', game, errorMessage)
+      if (discordWebhook) errorEmbeds.push({ game, meta: gamesMeta[game], message: errorMessage })
+      continue
     }
 
     // success responses
@@ -417,14 +503,19 @@ async function run(cookie, games, accountNumber = 1) {
       log('info', game, `${successCodes[code]}`)
 
       // Games without game record support (e.g. Petit Planet) get a minimal embed
-      if (gamesMeta[game]?.simple && discordWebhook) {
-        checkInResults.push({
-          game,
-          meta: gamesMeta[game],
-          account: null,
-          alreadySigned,
-          result: successCodes[code],
-        })
+      if (gamesMeta[game]?.simple) {
+        const entry = { game, meta: gamesMeta[game], account: null, alreadySigned, result: successCodes[code] }
+        if (discordWebhook) checkInResults.push(entry)
+        if (!alreadySigned && redeemableGames[game]) {
+          const account = await getRedemptionAccount(cookie, game)
+          if (account) {
+            const codeResults = await redeemCodesForAccount(game, { ...account, cookie })
+            if (codeResults.length && discordWebhook) {
+              entry.codeResults = codeResults
+              entry.redemptionAccount = account
+            }
+          }
+        }
         continue
       }
 
@@ -468,10 +559,10 @@ async function run(cookie, games, accountNumber = 1) {
     const errorCodes = {
       '-100': 'Your cookie has expired or is invalid. Please update your COOKIE secret',
       '-10002': "You haven't played this game",
-      '-500012': 'This event has ended. The act_id needs updating in index.js',
+      '-500012': 'HoYoLAB reports the event has ended (-500012). Verify the activity ID and API game identifier.',
     }
 
-    log('debug', game, `Headers`, Object.fromEntries(res.headers))
+    log('debug', game, `HTTP status`, res.status, 'Trace ID', res.headers.get('x-trace-id'))
     log('debug', game, `Response`, json)
 
     const errorMessage = errorCodes[code] ?? 'Undocumented error — report to Issues page if this persists'
@@ -596,12 +687,16 @@ async function sendCodeEmbed(entry) {
     color: entry.meta.color,
     title: `${entry.meta.fullName} Code Redemption`,
     author: {
-      name: `${entry.account.uid} - ${entry.account.nickname}`,
+      name: entry.redemptionAccount || entry.account ? `${(entry.redemptionAccount ?? entry.account).uid} - ${(entry.redemptionAccount ?? entry.account).nickname}` : entry.meta.fullName,
       icon_url: entry.meta.icon,
     },
-    fields: [
-      { name: 'Codes', value: codeLines.join('\n'), inline: false },
-    ],
+    fields: codeLines.reduce((fields, line) => {
+      const last = fields.at(-1)
+      const safeLine = line.slice(0, 1000)
+      if (last && last.value.length + safeLine.length + 1 <= 1024) last.value += '\n' + safeLine
+      else if (fields.length < 5) fields.push({ name: 'Codes', value: safeLine, inline: false })
+      return fields
+    }, []),
     timestamp: new Date().toISOString(),
     footer: { text: `${entry.meta.fullName} Code Redemption` },
   }
@@ -717,7 +812,7 @@ if (redeemOnly) {
       if (!redeemableGames[g]) continue
 
       log('debug', `\n----- REDEEMING CODES FOR ${g} -----`)
-      const account = await getAccountDetails(cookie, g)
+      const account = await getRedemptionAccount(cookie, g)
       if (!account) continue
 
       const codeResults = await redeemCodesForAccount(g, { ...account, cookie })
@@ -725,7 +820,8 @@ if (redeemOnly) {
         checkInResults.push({
           game: g,
           meta: gamesMeta[g],
-          account,
+          account: g === 'pp' ? null : account,
+          redemptionAccount: account,
           total: 0,
           alreadySigned: false,
           result: 'Code redemption only',
