@@ -12,6 +12,9 @@ const endpoints = {
   hsr: 'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202303301540311',
   hi3: 'https://sg-public-api.hoyolab.com/event/mani/sign?act_id=e202110291205111',
   tot: 'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202202281857121',
+  // act_id is verified from the Petit Planet check-in page; the host/path below follows
+  // the same luna/os pattern as hsr/tot and is UNVERIFIED — confirm on first run
+  pp:  'https://sg-public-api.hoyolab.com/event/luna/os/sign?act_id=e202611201450041',
 }
 
 // Metadata for rich Discord embeds
@@ -60,6 +63,12 @@ const gamesMeta = {
     color: 0x8B5BDE, // Purple from Tears of Themis branding
     infoUrl: 'https://sg-public-api.hoyolab.com/event/luna/os/info',
     homeUrl: 'https://sg-public-api.hoyolab.com/event/luna/os/home',
+  },
+  pp: {
+    fullName: 'Petit Planet',
+    author: 'Petit Planet',
+    color: 0x7FD1C7, // Placeholder soft teal — not researched from official branding
+    simple: true,    // No game record / rewards lookup yet (game ID and info/home URLs unverified)
   },
 }
 
@@ -323,7 +332,8 @@ async function redeemCodesForAccount(game, account) {
     } else if (result.invalidCode) {
       log('debug', `Code ${code} is expired or invalid, skipping`)
     } else {
-      if (result.success) allRedeemedCodes[game].add(code)
+      // Save to cache regardless of success/failure — if it was attempted, no need to retry
+      allRedeemedCodes[game].add(code)
       results.push({ code, ...result })
       log('info', game, `Code ${code}: ${result.message}`)
     }
@@ -338,7 +348,7 @@ async function redeemCodesForAccount(game, account) {
 let hasErrors = false
 let latestGames = []
 
-async function run(cookie, games) {
+async function run(cookie, games, accountNumber = 1) {
   if (!games) {
     games = latestGames
   } else {
@@ -352,7 +362,7 @@ async function run(cookie, games) {
     log('debug', `\n----- CHECKING IN FOR ${game} -----`)
 
     if (!(game in endpoints)) {
-      log('error', `Game ${game} is invalid. Available games are: zzz, gi, hsr, hi3, and tot`)
+      log('error', `Game ${game} is invalid. Available games are: zzz, gi, hsr, hi3, tot, and pp`)
       continue
     }
 
@@ -406,6 +416,18 @@ async function run(cookie, games) {
       const alreadySigned = code === '-5003'
       log('info', game, `${successCodes[code]}`)
 
+      // Games without game record support (e.g. Petit Planet) get a minimal embed
+      if (gamesMeta[game]?.simple && discordWebhook) {
+        checkInResults.push({
+          game,
+          meta: gamesMeta[game],
+          account: null,
+          alreadySigned,
+          result: successCodes[code],
+        })
+        continue
+      }
+
       // Fetch rich data for Discord embed
       if (gamesMeta[game] && discordWebhook) {
         const [account, signInfo, awards] = await Promise.all([
@@ -444,7 +466,7 @@ async function run(cookie, games) {
 
     // error responses
     const errorCodes = {
-      '-100': 'Your cookie is invalid, try setting up again',
+      '-100': 'Your cookie has expired or is invalid. Please update your COOKIE secret',
       '-10002': "You haven't played this game",
     }
 
@@ -453,6 +475,14 @@ async function run(cookie, games) {
 
     const errorMessage = errorCodes[code] ?? 'Undocumented error — report to Issues page if this persists'
     log('error', game, errorMessage)
+
+    // Expired cookie affects every game on this account: send a single alert and stop
+    if (code === '-100') {
+      if (discordWebhook) {
+        errorEmbeds.push({ cookieExpired: true, accountNumber, message: errorMessage })
+      }
+      break
+    }
 
     if (gamesMeta[game] && discordWebhook) {
       errorEmbeds.push({ game, meta: gamesMeta[game], message: errorMessage })
@@ -518,21 +548,23 @@ async function sendDiscordEmbed(entry) {
   // Use a muted grey for already-signed embeds, game color for fresh check-ins
   const embedColor = entry.alreadySigned ? 0x9B9B9B : entry.meta.color
 
-  const fields = [
-    { name: 'Nickname',        value: String(entry.account.nickname), inline: true },
-    { name: 'UID',             value: String(entry.account.uid),      inline: true },
-    { name: 'Rank',            value: String(entry.account.rank),     inline: true },
-    { name: 'Region',          value: String(entry.account.region),   inline: true },
-    ...(entry.award ? [{ name: "Today's Reward", value: `${entry.award.name} x${entry.award.count}`, inline: true }] : []),
-    { name: 'Total Check-Ins', value: String(entry.total),            inline: true },
-    { name: 'Result',          value: entry.result,                   inline: false },
-  ]
+  const fields = entry.account
+    ? [
+        { name: 'Nickname',        value: String(entry.account.nickname), inline: true },
+        { name: 'UID',             value: String(entry.account.uid),      inline: true },
+        { name: 'Rank',            value: String(entry.account.rank),     inline: true },
+        { name: 'Region',          value: String(entry.account.region),   inline: true },
+        ...(entry.award ? [{ name: "Today's Reward", value: `${entry.award.name} x${entry.award.count}`, inline: true }] : []),
+        { name: 'Total Check-Ins', value: String(entry.total),            inline: true },
+        { name: 'Result',          value: entry.result,                   inline: false },
+      ]
+    : [{ name: 'Result', value: entry.result, inline: false }]
 
   const embed = {
     color: embedColor,
     title: `${entry.meta.fullName} Daily Check-In`,
     author: {
-      name: `${entry.account.uid} - ${entry.account.nickname}`,
+      name: entry.account ? `${entry.account.uid} - ${entry.account.nickname}` : entry.meta.fullName,
       icon_url: entry.meta.icon,
     },
     fields,
@@ -584,7 +616,32 @@ async function sendCodeEmbed(entry) {
   }
 }
 
+async function sendCookieExpiredEmbed(entry) {
+  const embed = {
+    color: 0xFF0000,
+    title: '⚠️ HoYoLAB Cookie Expired',
+    description:
+      `The cookie for **account ${entry.accountNumber}** has expired or is invalid, so daily check-ins are failing.\n\n` +
+      'Log in to HoYoLAB again, copy a fresh cookie, and update the `COOKIE` secret in your GitHub repo ' +
+      '(Settings → Secrets and variables → Actions).',
+    timestamp: new Date().toISOString(),
+    footer: { text: 'HoYoLAB Daily Check-In' },
+  }
+
+  const res = await webhookPost({
+    username: 'HoYoLAB Check-In',
+    ...(discordUser ? { content: `<@${discordUser}>` } : {}),
+    embeds: [embed],
+  })
+
+  if (res.status !== 204) {
+    log('error', `Error sending cookie expired alert for account ${entry.accountNumber}`)
+  }
+}
+
 async function sendErrorEmbed(entry) {
+  if (entry.cookieExpired) return sendCookieExpiredEmbed(entry)
+
   const embed = {
     color: 0xFF0000,
     title: `${entry.meta.fullName} Daily Check-In — Error`,
@@ -680,7 +737,7 @@ if (redeemOnly) {
 } else {
   for (const index in cookies) {
     log('info', `-- CHECKING IN FOR ACCOUNT ${Number(index) + 1} --`)
-    await run(cookies[index], games[index])
+    await run(cookies[index], games[index], Number(index) + 1)
   }
 }
 
